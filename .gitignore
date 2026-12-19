@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+data/*.db*
+data/*.tmp
+media/*
+!media/.gitkeep

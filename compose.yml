@@ -1,0 +1,14 @@
+services:
+  media-library:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      MEDIA_DATABASE_PATH: /app/data/media.db
+      MEDIA_ROOT: /app/media
+      MEDIA_SCAN_INTERVAL_HOURS: "6"
+      MEDIA_STALE_SCAN_HOURS: "24"
+      MEDIA_STALE_RETENTION_DAYS: "30"
+    volumes:
+      - ./data:/app/data
+      - ./media:/app/media
