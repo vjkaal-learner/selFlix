@@ -8,6 +8,8 @@ from typing import Iterable
 
 from app.config import STALE_RETENTION_DAYS, SUPPORTED_EXTENSIONS
 from app.db import connect
+from app.grouping import sync_media_grouping
+from app.parser import parse_episode
 
 
 _SCAN_LOCK = threading.RLock()
@@ -43,7 +45,7 @@ def classify_media(relative_path: str, extension: str) -> tuple[str, str]:
     if not display_name:
         display_name = stem
 
-    if _EPISODE_PATTERN.search(relative_path):
+    if parse_episode(relative_path) is not None:
         media_type = "episode"
     else:
         media_type = "movie"
@@ -231,7 +233,7 @@ def scan_library(database_path, library_id: int) -> dict:
                     ).fetchone()
 
                     if existing is None:
-                        connection.execute(
+                        cursor = connection.execute(
                             "INSERT INTO media_items "
                             "(library_id, relative_path, display_name, media_type, extension, size_bytes, modified_at, missing, scan_generation, created_at, updated_at) "
                             "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
@@ -247,6 +249,12 @@ def scan_library(database_path, library_id: int) -> dict:
                                 now,
                                 now,
                             ),
+                        )
+                        media_item_id = int(cursor.lastrowid)
+                        sync_media_grouping(connection, library_id, media_item_id, relative_path, item["media_type"])
+                        connection.execute(
+                            "INSERT OR IGNORE INTO enrichment_jobs (media_item_id, status, queued_at) VALUES (?, 'queued', ?)",
+                            (media_item_id, now),
                         )
                         added += 1
                         continue
@@ -276,11 +284,21 @@ def scan_library(database_path, library_id: int) -> dict:
                             ),
                         )
                         updated += 1
+                        sync_media_grouping(connection, library_id, int(existing["id"]), relative_path, item["media_type"])
+                        connection.execute(
+                            "INSERT OR IGNORE INTO enrichment_jobs (media_item_id, status, queued_at) VALUES (?, 'queued', ?)",
+                            (int(existing["id"]), now),
+                        )
+                        connection.execute(
+                            "UPDATE enrichment_jobs SET status = 'queued', queued_at = ?, error = NULL WHERE media_item_id = ?",
+                            (now, int(existing["id"])),
+                        )
                     else:
                         connection.execute(
                             "UPDATE media_items SET scan_generation = ? WHERE id = ?",
                             (generation, int(existing["id"])),
                         )
+                        sync_media_grouping(connection, library_id, int(existing["id"]), relative_path, item["media_type"])
 
                 mismatch = connection.execute(
                     "SELECT id, missing FROM media_items WHERE library_id = ? AND scan_generation != ?",

@@ -6,7 +6,7 @@ def test_initial_migration_creates_catalog_schema(tmp_path):
 
     applied = run_migrations(database)
 
-    assert applied == [1]
+    assert applied == [1, 2]
 
     from app.db import connect
 
@@ -23,6 +23,9 @@ def test_initial_migration_creates_catalog_schema(tmp_path):
     assert "subtitle_tracks" in tables
     assert "playback_state" in tables
     assert "scan_jobs" in tables
-    assert [row["version"] for row in versions] == [1]
+    assert "media_metadata" in tables
+    assert "subtitles" in tables
+    assert "enrichment_jobs" in tables
+    assert [row["version"] for row in versions] == [1, 2]
 
     assert run_migrations(database) == []

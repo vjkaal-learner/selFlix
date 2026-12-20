@@ -5,6 +5,7 @@ from pathlib import Path
 from app.config import DATABASE_PATH
 from app.db import run_migrations
 from app.scanner import add_library, scan_all, scan_library
+from app.enrichment import process_enrichment_queue
 
 
 def main() -> int:
@@ -20,6 +21,9 @@ def main() -> int:
     scan_parser = subparsers.add_parser("scan", help="Scan enabled libraries")
     scan_parser.add_argument("--library-id", type=int)
 
+    enrich_parser = subparsers.add_parser("enrich", help="Process queued ffprobe/subtitle jobs")
+    enrich_parser.add_argument("--limit", type=int, default=20)
+
     args = parser.parse_args()
 
     if args.command == "migrate":
@@ -34,6 +38,11 @@ def main() -> int:
         return 0
 
     run_migrations(DATABASE_PATH)
+    if args.command == "enrich":
+        result = process_enrichment_queue(DATABASE_PATH, args.limit)
+        print(json.dumps(result))
+        return 0
+
     if args.library_id:
         result = scan_library(DATABASE_PATH, args.library_id)
     else:

@@ -9,13 +9,19 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field
 
 from app.config import DATABASE_PATH, SCAN_INTERVAL_HOURS, STALE_SCAN_HOURS, SUPPORTED_EXTENSIONS
 from app.db import connect, run_migrations
 from app.scanner import scan_all, scan_library, seed_libraries
+from app.enrichment import process_enrichment_queue
 
 
 CHUNK_SIZE = 1024 * 1024
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 @asynccontextmanager
@@ -53,7 +59,24 @@ async def lifespan(app: FastAPI):
             except Exception:
                 continue
 
+    try:
+        await asyncio.to_thread(process_enrichment_queue, DATABASE_PATH, 20)
+    except Exception:
+        pass
+
     async def scheduler() -> None:
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await asyncio.to_thread(process_enrichment_queue, DATABASE_PATH, 20)
+            except Exception:
+                pass
+
+            if SCAN_INTERVAL_HOURS > 0:
+                # Scheduled catalog scans are handled separately in an interval cycle.
+                pass
+
+    async def scan_scheduler() -> None:
         if SCAN_INTERVAL_HOURS <= 0:
             return
         while True:
@@ -64,17 +87,25 @@ async def lifespan(app: FastAPI):
                 continue
 
     task = asyncio.create_task(scheduler())
+    scan_task = asyncio.create_task(scan_scheduler())
     try:
         yield
     finally:
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        scan_task.cancel()
+        for background_task in (task, scan_task):
+            try:
+                await background_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="Media Library", lifespan=lifespan)
+
+
+class PlaybackProgress(BaseModel):
+    position_seconds: int = Field(default=0, ge=0)
+    completed: bool = False
 
 
 def get_db():
@@ -159,7 +190,138 @@ def get_media(media_id: int, db=Depends(get_db)):
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Media item not found")
+
+    result = dict(row)
+    result["metadata"] = dict(db.execute(
+        "SELECT * FROM media_metadata WHERE media_item_id = ?", (media_id,)
+    ).fetchone() or {})
+    result["subtitles"] = [dict(subtitle) for subtitle in db.execute(
+        "SELECT id, source_type, relative_path, language, title, track_index "
+        "FROM subtitles WHERE media_item_id = ? ORDER BY source_type, track_index, relative_path",
+        (media_id,),
+    ).fetchall()]
+    result["playback"] = dict(db.execute(
+        "SELECT position_seconds, completed, updated_at FROM playback_state WHERE media_item_id = ?",
+        (media_id,),
+    ).fetchone() or {"position_seconds": 0, "completed": 0, "updated_at": None})
+    return result
+
+
+@app.get("/api/movies")
+def list_movies(library_id: int | None = None, include_missing: bool = False, db=Depends(get_db)):
+    where = ["mi.media_type = 'movie'"]
+    params: list[object] = []
+    if not include_missing:
+        where.append("mi.missing = 0")
+    if library_id is not None:
+        where.append("mi.library_id = ?")
+        params.append(library_id)
+    rows = db.execute(
+        "SELECT mi.*, l.name AS library_name FROM media_items mi "
+        "JOIN libraries l ON l.id = mi.library_id WHERE " + " AND ".join(where) +
+        " ORDER BY mi.display_name COLLATE NOCASE",
+        params,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/series")
+def list_series(library_id: int | None = None, db=Depends(get_db)):
+    where = ["1 = 1"]
+    params: list[object] = []
+    if library_id is not None:
+        where.append("s.library_id = ?")
+        params.append(library_id)
+    rows = db.execute(
+        "SELECT s.id, s.library_id, s.title, s.sort_title, s.year, "
+        "COUNT(CASE WHEN mi.id IS NOT NULL THEN 1 END) AS episode_count "
+        "FROM series s LEFT JOIN episodes e ON e.series_id = s.id "
+        "LEFT JOIN media_items mi ON mi.id = e.media_item_id AND mi.missing = 0 "
+        "WHERE " + " AND ".join(where) +
+        " GROUP BY s.id, s.library_id, s.title, s.sort_title, s.year "
+        "ORDER BY s.sort_title COLLATE NOCASE, s.title COLLATE NOCASE",
+        params,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/series/{series_id}/seasons")
+def list_seasons(series_id: int, db=Depends(get_db)):
+    if db.execute("SELECT 1 FROM series WHERE id = ?", (series_id,)).fetchone() is None:
+        raise HTTPException(status_code=404, detail="Series not found")
+    rows = db.execute(
+        "SELECT e.season_number, COUNT(*) AS episode_count "
+        "FROM episodes e JOIN media_items mi ON mi.id = e.media_item_id "
+        "WHERE e.series_id = ? AND mi.missing = 0 "
+        "GROUP BY e.season_number ORDER BY e.season_number IS NULL, e.season_number",
+        (series_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/series/{series_id}/episodes")
+def list_episodes(series_id: int, season_number: int | None = None, db=Depends(get_db)):
+    if db.execute("SELECT 1 FROM series WHERE id = ?", (series_id,)).fetchone() is None:
+        raise HTTPException(status_code=404, detail="Series not found")
+    where = ["e.series_id = ?", "mi.missing = 0"]
+    params: list[object] = [series_id]
+    if season_number is not None:
+        where.append("e.season_number = ?")
+        params.append(season_number)
+    rows = db.execute(
+        "SELECT mi.id, mi.relative_path, mi.display_name, mi.extension, mi.size_bytes, "
+        "e.season_number, e.episode_number, e.sort_name "
+        "FROM episodes e JOIN media_items mi ON mi.id = e.media_item_id "
+        "WHERE " + " AND ".join(where) +
+        " ORDER BY e.season_number IS NULL, e.season_number, e.episode_number IS NULL, e.episode_number, mi.relative_path",
+        params,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/libraries/{library_id}/browse")
+def browse_library(library_id: int, db=Depends(get_db)):
+    if db.execute("SELECT 1 FROM libraries WHERE id = ?", (library_id,)).fetchone() is None:
+        raise HTTPException(status_code=404, detail="Library not found")
+    movies = db.execute(
+        "SELECT id, relative_path, display_name, size_bytes, duration_seconds, width, height "
+        "FROM media_items WHERE library_id = ? AND media_type = 'movie' AND missing = 0 "
+        "ORDER BY display_name COLLATE NOCASE",
+        (library_id,),
+    ).fetchall()
+    series = db.execute(
+        "SELECT s.id, s.title, s.sort_title, s.year, COUNT(CASE WHEN mi.id IS NOT NULL THEN 1 END) AS episode_count "
+        "FROM series s LEFT JOIN episodes e ON e.series_id = s.id "
+        "LEFT JOIN media_items mi ON mi.id = e.media_item_id AND mi.missing = 0 "
+        "WHERE s.library_id = ? GROUP BY s.id ORDER BY s.sort_title COLLATE NOCASE, s.title COLLATE NOCASE",
+        (library_id,),
+    ).fetchall()
+    return {"movies": [dict(row) for row in movies], "series": [dict(row) for row in series]}
+
+
+@app.put("/api/media/{media_id}/progress")
+def update_progress(media_id: int, payload: PlaybackProgress, db=Depends(get_db)):
+    if db.execute("SELECT 1 FROM media_items WHERE id = ?", (media_id,)).fetchone() is None:
+        raise HTTPException(status_code=404, detail="Media item not found")
+    now = utc_now()
+    db.execute(
+        "INSERT INTO playback_state (media_item_id, position_seconds, completed, updated_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(media_item_id) DO UPDATE SET position_seconds = excluded.position_seconds, "
+        "completed = excluded.completed, updated_at = excluded.updated_at",
+        (media_id, payload.position_seconds, 1 if payload.completed else 0, now),
+    )
+    db.commit()
+    row = db.execute(
+        "SELECT media_item_id, position_seconds, completed, updated_at FROM playback_state WHERE media_item_id = ?",
+        (media_id,),
+    ).fetchone()
     return dict(row)
+
+
+@app.post("/api/enrichment/process")
+def process_enrichment(limit: int = Query(default=20, ge=1, le=100)):
+    return process_enrichment_queue(DATABASE_PATH, limit)
 
 
 def resolve_media_path(db, media_id: int) -> tuple[dict, Path]:
